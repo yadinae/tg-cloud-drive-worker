@@ -24,7 +24,9 @@
 | `TG_BOT_TOKEN` | ✅ | — | Telegram Bot Token（从 @BotFather 获取）|
 | `STORAGE_CHANNEL_ID` | ✅ | — | 存储频道/群组的数字 ID（如 `-1001234567890`）|
 | `DRIVE_AUTH_TOKEN` | ✅ | — | 前端登录用的 Bearer Token |
-| `TG_API_BASE_URL` | ❌ | `https://api.telegram.org` | 自定义 Bot API 服务器地址（自建 Bot API 可突破 2GB 上限）|
+| `TG_API_BASE_URL` | ❌ | `https://api.telegram.org` | 自定义 Bot API 服务器地址（自建 Bot API 可突破 2GB 上限；见下文“自建 Bot API”）|
+| `TG_FILES_BASE_URL` | ❌ | — | 自建 Bot API（`--local`）的文件服务器地址；`getFile` 在 local 模式下返回服务器绝对路径，必须靠它换成可下载的 URL，否则下载会失败 |
+| `TG_FILES_AUTH_TOKEN` | ❌ | — | Worker 访问 `TG_FILES_BASE_URL` 时带的 Bearer token（文件服务器前置代理校验用）|
 | `TG_API_CONCURRENCY` | ❌ | `5` | Bot API 最大并发调用数 |
 
 ## 架构对比
@@ -201,10 +203,27 @@ bash deploy.sh
 
 | 限制 | 说明 | 解决方案 |
 |:----|:-----|:---------|
-| **Bot API 下载限制 ~20MB** | `getFile` 方法无法返回 >20MB 文件的下载路径 | 前端分块上传（每块 ≤18MB），下载时 Worker 逐块拉取后流式拼接 |
-| **文件大小上限 ~900MB（官方 Bot API）** | 分块硬上限 `MAX_CHUNK = 50` 块 × 18MB（`worker/src/storage.ts`） | 超过 900MB 请架设 [Local Bot API](https://core.telegram.org/bots/api#using-a-local-bot-api-server)，设置 `TG_API_BASE_URL` 环境变量，自建后才可能超过 2GB |
+| **Bot API 下载限制 ~20MB** | `getFile` 方法无法返回 >20MB 文件的下载路径 | 前端分块上传（每块 ≤18MB），下载时 Worker 逐块拉取后流式拼接；自建 `--local` 服务器后单块下载上限变为 2GB（`worker/src/bot.ts: getMaxChunkDownloadSize`） |
+| **文件大小上限 2GB** | 分块上限 `MAX_CHUNKS = 114` 块 × 18MB（`worker/src/storage.ts`），即 2GB；单次上传（`uploadCompleteFile`，整文件进内存）实际远低于此，大文件必须走浏览器分块上传 | 超过 2GB 请分卷后再传。2GB 是 Telegram 单文件上限，不是本仓库能绕过的 |
 
-> **自建 Bot API Server**：设置 `TG_API_BASE_URL` 后可绕过官方 API 的限制，直接上传/下载 >2GB 的文件，无需浏览器端分块。参见 [Telegram Bot API 自部署文档](https://github.com/tdlib/telegram-bot-api)。
+> **自建 Bot API Server（可选，不装也能到 2GB）**：18MB 分块 + 114 块上限在官方 API 下已经能到 2GB，自建服务器不是必需的；它真正的用处是单块可达 2GB（例如 Agent 单次上传大文件），以及 `getFile` 下载不限量。部署时注意三件事，缺一不可，否则上传通了下载会断：
+>
+> 1. **先在官方 API 上 `logOut` 再切过去**：同一个 Bot token 不能同时登录官方 API 和自建服务器，切过去后官方侧约 10 分钟不可用。
+> 2. **`getFile` 在 `--local` 下返回服务器绝对路径**（如 `/var/lib/telegram-bot-api/<bot_id>/documents/...`），不是下载 URL，`/file/bot<token>/...` 会 404。必须同时开文件服务器：GramIO 镜像 `FILE_SERVER=1`（内置 nginx，`:8080`），或 nginx sidecar 共享同一 volume 只读；再把 `TG_FILES_BASE_URL` 设成它的地址，Worker 会把绝对路径换成文件服务器 URL。`TELEGRAM_LOCAL=0` 能让 `/file/...` 重新工作，但会丢掉 2GB/不限量，别用。
+> 3. **绝不要把 8081 / 8080 直接暴露到公网**：Bot API 服务器只认 URL 里的 Bot token，没有别的鉴权；文件服务器的 URL 甚至不带 token。正确做法是只监听 `127.0.0.1`，经 Cloudflare Tunnel 等反向代理出去，并在代理层校验 Worker 发的 `Authorization: Bearer <TG_FILES_AUTH_TOKEN>`（Bot API 口本身由 token 保护）。
+>
+> 部署示例（GramIO 镜像，`api_id/api_hash` 去 my.telegram.org 申请）：
+>
+> ```bash
+> docker run -d --name telegram-bot-api \
+>   -e TELEGRAM_API_ID=123456 -e TELEGRAM_API_HASH=<api_hash> \
+>   -e FILE_SERVER=1 -p 127.0.0.1:8081:8081 -p 127.0.0.1:8080:8080 \
+>   -v telegram-bot-api-data:/var/lib/telegram-bot-api \
+>   ghcr.io/gramiojs/telegram-bot-api:latest
+> # 再设 Worker secrets：TG_API_BASE_URL=<隧道地址:8081>，TG_FILES_BASE_URL=<隧道地址:8080>
+> ```
+>
+> 另外注意 Worker 的子请求上限：2GB 文件下载要拉 114 块 × 2 次子请求 ≈ 228 次，Free 计划 50 次/请求不够，Paid 计划 1,000+ 次才够；KV 读（finalize 每块 1 次）是 1,000 次/请求，与计划无关。Free 计划下 >~450MB 的下载可能因子请求超限失败，这是 Cloudflare 侧的限制，不是 Telegram 的。
 
 ## 分块上传机制
 

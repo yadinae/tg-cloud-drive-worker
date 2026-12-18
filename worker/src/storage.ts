@@ -1,12 +1,22 @@
 import type { Env, ChunkInfo, UploadProgress } from './types';
-import { sendDocumentToChannel, streamFileFromTelegram, getTelegramFilePath, deleteTelegramMessage } from './bot';
+import { sendDocumentToChannel, streamFileFromTelegram, getTelegramFilePath, deleteTelegramMessage, getMaxChunkDownloadSize } from './bot';
 import { createFile, updateFileManifest, getFile } from './metadata';
 import { fetchPublicUrl, UrlBlockedError } from './ssrf';
 import { parseRangeHeader } from './range';
 
 // ───── Constants ─────
-const CHUNK_SIZE = 18 * 1024 * 1024; // 18MB per chunk — under Bot API 20MB download limit
-const MAX_CHUNKS = 50;              // Hard limit: 50 chunks ≈ 900MB (Worker sub-request limit)
+// CHUNK_SIZE stays 18MB on purpose, even with a local Bot API server:
+// it is under the cloud API's 20MB getFile limit, so a file uploaded
+// while TG_API_BASE_URL points at a local server can still be downloaded
+// if the Worker is ever pointed back at api.telegram.org, and each chunk
+// is one Worker subrequest — a 2GB chunk would blow the Worker's memory
+// and request-size limits long before Telegram's 2GB ceiling matters.
+// Total size grows by adding MORE 18MB chunks, not bigger ones:
+// 114 chunks × 18MB ≈ 2GB (Telegram's per-file ceiling; the split is
+// across Telegram messages, so the total is not one Telegram file).
+export const CHUNK_SIZE = 18 * 1024 * 1024;
+export const MAX_FILE_SIZE = 2 * 1024 * 1024 * 1024; // 2GB
+export const MAX_CHUNKS = Math.ceil(MAX_FILE_SIZE / CHUNK_SIZE); // 114
 const UPLOAD_PREFIX = 'up:'; // KV prefix for in-progress chunked uploads
 
 /**
@@ -22,10 +32,14 @@ export async function uploadCompleteFile(
 ): Promise<{ fileId: number; manifest: ChunkInfo[] }> {
   const totalSize = fileBuffer.byteLength;
   const totalChunks = Math.ceil(totalSize / CHUNK_SIZE);
-  if (totalChunks > MAX_CHUNKS) {
-    const maxSize = MAX_CHUNKS * CHUNK_SIZE / (1024 * 1024);
-    throw new Error(`文件过大（${(totalSize / 1024 / 1024).toFixed(0)}MB），超过 ${MAX_CHUNKS} 块上限（${maxSize}MB）。请自建 Bot API 服务器以支持更大文件。`);
+  if (totalSize > MAX_FILE_SIZE || totalChunks > MAX_CHUNKS) {
+    throw new Error(`文件过大（${(totalSize / 1024 / 1024).toFixed(0)}MB），超过 2GB 上限（${MAX_CHUNKS} 块 × 18MB）。请用浏览器分块上传，或分卷后再传。`);
   }
+  // NOTE: this single-shot path holds the whole file in Worker memory, so
+  // in practice it tops out well below 2GB (Worker memory / request size).
+  // Large files must use the frontend chunked path (one 18MB chunk per
+  // Worker invocation, see receiveUploadChunk / finalizeChunkedUpload),
+  // which is what the 114-chunk cap is really for.
   const fileId = `${fileName}-${Date.now()}`;
 
   const emitProgress = (status: UploadProgress['status'], uploadedChunks: number, uploadedBytes: number) => {
@@ -224,11 +238,14 @@ export async function downloadFileStream(
     lastIdx = last === -1 ? manifest.length - 1 : last;
   }
 
-  // Check Bot API download limit
-  const tooBigChunk = manifest.find(c => c.size > 20 * 1024 * 1024);
+  // Check Bot API download limit: 20MB on the cloud API, 2GB on a local
+  // server (--local, unlimited in practice). Chunks written by this
+  // Worker are 18MB, so this only fires for foreign / legacy manifests.
+  const maxChunkDownload = getMaxChunkDownloadSize(env);
+  const tooBigChunk = manifest.find(c => c.size > maxChunkDownload);
   if (tooBigChunk) {
     return new Response(JSON.stringify({
-      error: `Chunk ${tooBigChunk.part_index} is ${(tooBigChunk.size / 1024 / 1024).toFixed(0)}MB, exceeding Bot API 20MB download limit.`
+      error: `Chunk ${tooBigChunk.part_index} is ${(tooBigChunk.size / 1024 / 1024).toFixed(0)}MB, exceeding the ${(maxChunkDownload / 1024 / 1024).toFixed(0)}MB per-chunk download limit for this Bot API.`
     }), { status: 400, headers: { 'Content-Type': 'application/json' } });
   }
 
@@ -370,6 +387,18 @@ export async function receiveUploadChunk(
   topicId: number,
   chunkBuffer: ArrayBuffer,
 ): Promise<{ ok: boolean; chunkIndex: number }> {
+  if (!Number.isInteger(totalChunks) || totalChunks < 1 || totalChunks > MAX_CHUNKS) {
+    throw new Error(`Chunk ${chunkIndex} upload failed: totalChunks ${totalChunks} is outside 1–${MAX_CHUNKS} (file over 2GB).`);
+  }
+  if (!Number.isInteger(chunkIndex) || chunkIndex < 0 || chunkIndex >= totalChunks) {
+    throw new Error(`Chunk ${chunkIndex} upload failed: chunkIndex outside 0–${totalChunks - 1}.`);
+  }
+  if (fileSize > MAX_FILE_SIZE) {
+    throw new Error(`Chunk ${chunkIndex} upload failed: file size ${(fileSize / 1024 / 1024).toFixed(0)}MB exceeds the 2GB limit.`);
+  }
+  if (chunkBuffer.byteLength > CHUNK_SIZE) {
+    throw new Error(`Chunk ${chunkIndex} upload failed: chunk is ${(chunkBuffer.byteLength / 1024 / 1024).toFixed(1)}MB, over the 18MB chunk size.`);
+  }
   const chunkFileName = totalChunks > 1 ? `${fileName}.part${String(chunkIndex).padStart(4, '0')}` : fileName;
   const chunkKey = `${UPLOAD_PREFIX}${uploadId}:${chunkIndex}`;
 
@@ -431,6 +460,19 @@ export async function finalizeChunkedUpload(
   mimeType: string,
   totalChunks: number,
 ): Promise<{ fileId: number; manifest: ChunkInfo[] }> {
+  if (!Number.isInteger(totalChunks) || totalChunks < 1 || totalChunks > MAX_CHUNKS) {
+    throw new Error(`Finalize failed: totalChunks ${totalChunks} is outside 1–${MAX_CHUNKS} (file over 2GB).`);
+  }
+  if (fileSize > MAX_FILE_SIZE) {
+    throw new Error(`Finalize failed: file size ${(fileSize / 1024 / 1024).toFixed(0)}MB exceeds the 2GB limit.`);
+  }
+  // NOTE on Worker limits: finalize does one KV get per chunk. KV reads
+  // have a 1,000/request internal subrequest allowance regardless of plan,
+  // so 114 chunks are fine here. The tighter limit is the download path:
+  // each chunk costs 2 external subrequests (getFile + file fetch), so a
+  // full 2GB download needs ~228 — over the 50/request Free-plan limit,
+  // within the Paid plan's 1,000+/request. If downloads of >~450MB files
+  // start failing with subrequest errors on a Free plan, that is the cause.
   // Idempotency: if this uploadId already finalized (client retried after a
   // lost response), return the existing file — the chunks were already
   // consumed and the KV entries deleted.
