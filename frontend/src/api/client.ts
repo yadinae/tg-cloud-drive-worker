@@ -1,6 +1,10 @@
 // HTTP API client — replaces GramJS client
 const API_BASE = '';
 const CHUNK_THRESHOLD = 18 * 1024 * 1024; // 18MB — uploads > this get chunked client-side
+// Kept at 18MB on purpose (see worker/src/storage.ts): under the cloud
+// API's 20MB getFile limit, so files stay downloadable even without a
+// local Bot API server. Total size grows by adding chunks, not bigger ones.
+const MAX_FILE_SIZE = 2 * 1024 * 1024 * 1024; // 2GB = 114 chunks × 18MB
 
 function getSessionId(): string | null {
   return localStorage.getItem('tgcd_session_id');
@@ -108,6 +112,9 @@ function getAuthHeader(): Record<string, string> {
  *   chunks and continues from where it left off.
  */
 export function uploadFile(topicId: number, file: File, onProgress?: (pct: number) => void, folderId?: number | null): Promise<{ ok: boolean; fileId: number }> {
+  if (file.size > MAX_FILE_SIZE) {
+    return Promise.reject(new Error(`文件过大（${(file.size / 1024 / 1024).toFixed(0)}MB），超过 2GB 上限，请分卷后再传。`));
+  }
   const authHeaders = getAuthHeader();
 
   // ─── Small files: single upload with retry (idempotent via uploadId) ───
@@ -137,7 +144,7 @@ export function uploadFile(topicId: number, file: File, onProgress?: (pct: numbe
 
   // ─── Large files: chunked upload with resume ───
   const CHUNK_SIZE = 18 * 1024 * 1024; // 18MB per chunk — must be under Bot API 20MB download limit
-  const totalChunks = Math.ceil(file.size / CHUNK_SIZE);
+  const totalChunks = Math.ceil(file.size / CHUNK_SIZE); // ≤114 for a 2GB file; server enforces the same cap
 
   // Try to resume a previous interrupted upload of the same file.
   let session = findResumeSession(topicId, folderId, file);

@@ -4,6 +4,8 @@
 
 | 日期 | 主题 | 类型 | 文件 |
 |---|---|---|---|
+| 2026-12-18 | 自建 Bot API 到 2GB（A 方案）：114×18MB，`--local` 的 getFile 绝对路径陷阱与文件服务器 | 实现 | [2026-12-18-local-bot-api-2gb.md](2026-12-18-local-bot-api-2gb.md) |
+| 2026-12-18 | Tele2Drive 的 2GB 是 MTProto 用户账号上限 + 1.9GB 分块，tg-cloud-drive 能否借鉴 | 研究 | [2026-12-18-tele2drive-2gb.md](2026-12-18-tele2drive-2gb.md) |
 | 2026-11-18 | 拆分 worker/src/index.ts（1,790 行 → 87 行，纯搬移零行为变化） | 重构 | [2026-11-18-split-index-ts.md](2026-11-18-split-index-ts.md) |
 | 2026-11-18 | 多块文件下载支持 Range（断点续传、分块并行） | 实现 | [2026-11-18-range-support.md](2026-11-18-range-support.md) |
 | 2026-11-15 | 口令猜测加 IP 限流（登录 5/15 分钟，分享 10/10 分钟） | 安全 | [2026-11-15-password-rate-limit.md](2026-11-15-password-rate-limit.md) |

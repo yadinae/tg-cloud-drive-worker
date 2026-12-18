@@ -9,8 +9,22 @@ export interface Env {
   DRIVE_AUTH_TOKEN: string;
   /** Optional: custom Bot API base URL (e.g. self-hosted Bot API server).
    *  Defaults to https://api.telegram.org when not set.
-   *  Enables >2GB file uploads via local Bot API server. */
+   *  A local server in --local mode lifts sendDocument to 2GB and getFile
+   *  downloads to unlimited — but only if the bot token is first logged
+   *  out of the cloud API (a token cannot be live on both at once), and
+   *  getFile then returns an absolute server path, so TG_FILES_BASE_URL
+   *  below is also required for downloads. See worker/src/bot.ts. */
   TG_API_BASE_URL?: string;
+  /** Optional: base URL of the file server that serves a local Bot API
+   *  server's working dir over HTTP (GramIO image: FILE_SERVER=1, or an
+   *  nginx sidecar sharing the same volume read-only). Only used when
+   *  getFile returns an absolute path (local mode). Never expose this
+   *  server publicly without proxy auth — its URLs are token-less. */
+  TG_FILES_BASE_URL?: string;
+  /** Optional: Bearer token sent by the Worker when fetching from
+   *  TG_FILES_BASE_URL, for a proxy in front of the file server that
+   *  checks it. Set via wrangler secret. */
+  TG_FILES_AUTH_TOKEN?: string;
   /** Optional: max concurrent Bot API calls per instance (default: 2).
    *  Helps prevent 429 rate limits under heavy upload concurrency. */
   TG_API_CONCURRENCY?: string;  // parsed as number, default 2

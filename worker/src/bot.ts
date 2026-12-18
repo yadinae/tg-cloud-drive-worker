@@ -112,6 +112,55 @@ function botFileUrl(env: Env, filePath: string): string {
   return `${getBaseUrl(env)}/file/bot${env.TG_BOT_TOKEN}/${filePath}`;
 }
 
+// ───── Local Bot API mode ─────
+// A self-hosted telegram-bot-api in --local mode lifts sendDocument to 2GB
+// and getFile downloads to unlimited, but getFile then returns an ABSOLUTE
+// path on that server's disk (e.g. /var/lib/telegram-bot-api/<bot_id>/...),
+// NOT a download URL. The familiar /file/bot<token>/<path> URL 404s in
+// --local mode, so the Worker cannot use it. See GramIO's local Bot API
+// docs: the image can serve its working dir itself with FILE_SERVER=1
+// (bundled nginx on :8080, token-less URLs), or an nginx sidecar can do
+// the same. TG_FILES_BASE_URL points at that file server; the Worker
+// turns the absolute file_path into a URL by swapping the work-dir prefix.
+// With TELEGRAM_LOCAL=0 the /file/... URL works again, but the 2GB /
+// unlimited limits are lost — so that mode is not a substitute here.
+const LOCAL_WORK_DIR = '/var/lib/telegram-bot-api/';
+
+export function isLocalBotApi(env: Env): boolean {
+  const base = getBaseUrl(env).replace(/\/+$/, '').toLowerCase();
+  return base !== 'https://api.telegram.org';
+}
+
+/** Max single-chunk size the download path may fetch: 20MB on the cloud
+ *  API (getFile limit), 2GB on a local server (--local, unlimited in
+ *  practice — 2GB is Telegram's per-file ceiling). */
+export function getMaxChunkDownloadSize(env: Env): number {
+  return isLocalBotApi(env) ? 2 * 1024 * 1024 * 1024 : 20 * 1024 * 1024;
+}
+
+/**
+ * Resolve a getFile file_path to a URL the Worker can fetch.
+ * Cloud mode: relative path → /file/bot<token>/<path> on the Bot API base.
+ * Local mode: absolute path → TG_FILES_BASE_URL + relative path.
+ * Throws a clear error when local mode has no file server configured,
+ * instead of silently fetching a URL that will 404.
+ */
+export function resolveFileDownloadUrl(env: Env, filePath: string): string {
+  if (!filePath.startsWith('/')) return botFileUrl(env, filePath);
+  const filesBase = env.TG_FILES_BASE_URL?.trim().replace(/\/+$/, '');
+  if (!filesBase) {
+    throw new Error(
+      'Local Bot API returned an absolute file path, but TG_FILES_BASE_URL is not set. ' +
+      'Enable the file server on the Bot API host (GramIO image: FILE_SERVER=1) and set ' +
+      'TG_FILES_BASE_URL to its base URL so the Worker can fetch the file.',
+    );
+  }
+  const rel = filePath.startsWith(LOCAL_WORK_DIR)
+    ? filePath.slice(LOCAL_WORK_DIR.length)
+    : filePath.replace(/^\/+/, '');
+  return `${filesBase}/${rel}`;
+}
+
 // ───── 429 retry helper ─────
 
 async function parseRetryAfter(res: Response, method: string, attempt: number, max: number): Promise<number> {
@@ -238,11 +287,18 @@ export async function streamFileFromTelegram(
 
   const filePath = data.result.file_path;
   const fileSize = data.result.file_size;
-  const dlUrl = botFileUrl(env, filePath);
+  // Local mode: absolute path → file-server URL (throws a clear error if
+  // TG_FILES_BASE_URL is missing). Cloud mode: /file/bot<token>/<path>.
+  const dlUrl = resolveFileDownloadUrl(env, filePath);
 
   // Step 2: fetch the file from Telegram and stream it back
   const headers: Record<string, string> = {};
   if (range) headers['Range'] = range;
+  // If the file server sits behind a proxy that checks a shared secret,
+  // send it. Cloud mode ignores this (no such header is set there).
+  if (filePath.startsWith('/') && env.TG_FILES_AUTH_TOKEN) {
+    headers['Authorization'] = `Bearer ${env.TG_FILES_AUTH_TOKEN}`;
+  }
 
   // Abort controller with 25s timeout for the download
   const controller = new AbortController();
@@ -286,6 +342,9 @@ export async function streamFileFromTelegram(
 
 /**
  * Get just the file path for direct download (used for share links).
+ * Local mode returns an absolute server path, which a browser cannot use
+ * as a download URL — throw so callers fall back to the Worker proxy
+ * (shares.ts already catches this and returns { ok: true } for proxy).
  */
 export async function getTelegramFilePath(
   env: Env,
@@ -296,6 +355,10 @@ export async function getTelegramFilePath(
 
   if (!data.ok || !data.result?.file_path) {
     throw new Error(`Bot API getFile failed: ${data.description || 'unknown'}`);
+  }
+
+  if (data.result.file_path.startsWith('/')) {
+    throw new Error('Local Bot API file path cannot be used as a direct download URL; use the Worker proxy download instead.');
   }
 
   return botFileUrl(env, data.result.file_path);
